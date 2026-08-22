@@ -31,6 +31,10 @@ if os.name == "nt":
 # ---------------------------------------------------------------------------
 
 
+# 子进程调用的公共参数
+_RUN_KW = dict(capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+
 def run_hidden(cmd, **kwargs):
     """运行子进程且不弹出控制台窗口 (Windows)"""
     if os.name == "nt":
@@ -41,13 +45,8 @@ def run_hidden(cmd, **kwargs):
 def find_pythons() -> list:
     """查找系统中可用的 Python 解释器 (跨平台)"""
     found, seen = [], set()
-    # 打包成 exe 后 sys.executable 指向程序自身 (venv-manager.exe),
-    # 它不是解释器, 必须排除, 否则用其创建 venv 会再次启动 GUI 形成死循环
-    frozen = bool(getattr(sys, "frozen", False))
-    if frozen:
-        self_exe = str(Path(sys.executable).resolve()).lower()
-    else:
-        self_exe = ""
+    # 打包成 exe 后 sys.executable 指向程序自身, 不是解释器, 必须排除以免死循环
+    self_exe = str(Path(sys.executable).resolve()).lower() if getattr(sys, "frozen", False) else ""
 
     def add(path):
         # 排除 Windows 商店别名 (python.exe 的 0 字节 stub)
@@ -68,30 +67,21 @@ def find_pythons() -> list:
         add(sys.executable)  # 源码运行时, sys.executable 是有效解释器
 
     if os.name == "nt":
-        # 1) py 启动器: 逐行读取 "路径 注册信息" 格式, 取行首路径
-        try:
-            r = run_hidden(["py", "-0p"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=15)
-            if r.returncode == 0:
-                for line in r.stdout.splitlines():
-                    stripped = line.strip()
-                    if stripped:
-                        add(stripped.split()[0])
-        except Exception:
-            pass
-        # 2) 兜底: where python
-        try:
-            r = run_hidden(["where", "python"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=15)
-            if r.returncode == 0:
-                for line in r.stdout.splitlines():
-                    add(line.strip())
-        except Exception:
-            pass
+        # 1) py 启动器: 逐行读取 "路径 注册信息" 格式, 取行首路径; 2) 兜底: where python
+        for cmd, take_first in ((["py", "-0p"], True), (["where", "python"], False)):
+            try:
+                r = run_hidden(cmd, timeout=15, **_RUN_KW)
+                if r.returncode == 0:
+                    for line in r.stdout.splitlines():
+                        stripped = line.strip()
+                        if stripped:
+                            add(stripped.split()[0] if take_first else stripped)
+            except Exception:
+                pass
     else:
-        # 1) PATH 中的解释器
+        # PATH 中的解释器
         for name in ("python3", "python"):
-            p = shutil_which(name)
+            p = shutil.which(name)
             if p:
                 add(p)
         # 2) 常见安装位置 (macOS 官方安装器 / Homebrew / Linux 发行版)
@@ -122,24 +112,12 @@ def find_pythons() -> list:
     return found
 
 
-def shutil_which(name: str) -> str:
-    """跨平台查找 PATH 中的可执行文件 (Windows 上兼容 python 等无 .exe 后缀名)"""
-    exts = [""]
-    if os.name == "nt":
-        exts = [".exe", ".bat", ".cmd"]
-    for ext in exts:
-        p = shutil.which(name + ext)
-        if p:
-            return p
-    return ""
-
-
 def python_version(python: str) -> str:
     """获取解释器版本号"""
     try:
         r = run_hidden(
             [python, "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+            timeout=15, **_RUN_KW,
         )
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
@@ -165,41 +143,40 @@ def count_site_packages(site_packages: Path) -> int:
     try:
         for entry in site_packages.iterdir():
             n = entry.name
-            # 包元数据目录: pkg-1.0.dist-info / pkg-1.0.egg-info -> pkg
-            if n.endswith((".dist-info", ".egg-info")):
+            if n.endswith((".dist-info", ".egg-info")):  # 元数据目录 pkg-1.0.dist-info -> pkg
                 names.add(n.rsplit("-", 1)[0])
-            elif entry.is_dir():
+            elif entry.is_dir():  # 其余约定文件 (.txt/.egg-link 等) 不算包
                 names.add(n)
-            elif n.endswith(".py"):
+            elif n.endswith((".py", ".pth")):
                 names.add(Path(n).stem)
-            elif n.endswith((".pth", ".egg-link", ".txt")):
-                # 约定文件不算包, 但 .pth 常对应真实包
-                if n.endswith(".pth"):
-                    names.add(Path(n).stem)
-            # 其他扩展模块 (.so/.pyd/.pyc 等) 通过 dist-info 已覆盖, 忽略
+            # 其他扩展模块 (.so/.pyd 等) 通过 dist-info 已覆盖, 忽略
     except OSError:
         return 0
     return len(names)
 
 
-def venv_activate_hint(venv_dir) -> str:
-    """生成激活/启动虚拟环境的命令提示 (按平台)"""
+def venv_activate_commands(venv_dir) -> list:
+    """返回 [(shell 标签, 激活命令), ...] (按平台)"""
     venv = str(venv_dir).replace("\\", "/")
-    lines = []
     if os.name == "nt":
-        act = f"{venv}/Scripts/activate.bat"
-        lines.append("Windows (cmd):")
-        lines.append(f"  {act}")
-        lines.append("")
-        lines.append("Windows (PowerShell):")
-        lines.append(f"  {venv}/Scripts/Activate.ps1")
-    else:
-        lines.append("Linux / macOS (bash / zsh):")
-        lines.append(f"  source {venv}/bin/activate")
-        lines.append("")
-        lines.append("Linux (sh / dash, POSIX):")
-        lines.append(f"  . {venv}/bin/activate")
-    lines.append("")
+        return [
+            ("cmd", f"{venv}/Scripts/activate.bat"),
+            ("PowerShell", f"{venv}/Scripts/Activate.ps1"),
+        ]
+    return [
+        ("bash / zsh", f"source {venv}/bin/activate"),
+        ("sh (POSIX)", f". {venv}/bin/activate"),
+    ]
+
+
+DEACTIVATE_COMMANDS = [("任意 shell", "deactivate")]  # 激活后通用
+
+
+def venv_activate_hint(venv_dir) -> str:
+    """生成激活虚拟环境的命令提示 (按平台)"""
+    lines = []
+    for label, cmd in venv_activate_commands(venv_dir):
+        lines += [f"{label}:", f"  {cmd}", ""]
     lines.append("激活后命令行前缀会出现 (venv 名称), 输入 deactivate 退出")
     return "\n".join(lines)
 
@@ -216,10 +193,7 @@ def get_venv_info(venv_dir: Path) -> dict:
     }
 
     # 定位解释器并获取版本
-    if os.name == "nt":
-        exe = venv_dir / "Scripts" / "python.exe"
-    else:
-        exe = venv_dir / "bin" / "python"
+    exe = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if exe.is_file():
         info["version"] = python_version(str(exe))
         info["python"] = str(exe)
@@ -242,8 +216,7 @@ def get_venv_info(venv_dir: Path) -> dict:
 
     # 统计已安装包
     if os.name == "nt":
-        sp = venv_dir / "Lib" / "site-packages"
-        info["packages"] = count_site_packages(sp)
+        info["packages"] = count_site_packages(venv_dir / "Lib" / "site-packages")
     else:
         info["packages"] = sum(
             count_site_packages(Path(sp)) for sp in glob.glob(str(venv_dir / "lib" / "python*" / "site-packages"))
@@ -364,13 +337,10 @@ class VenvManagerApp(tk.Tk):
     def _fill_pythons_worker(self):
         """后台线程: 查找解释器并获取版本"""
         try:
-            pythons = find_pythons()
-            labels = []
-            for p in pythons:
-                labels.append((p, f"Python {python_version(p)}  ({p})"))
-            self.after(0, self._show_pythons, labels)
+            labels = [(p, f"Python {python_version(p)}  ({p})") for p in find_pythons()]
         except Exception:
-            self.after(0, self._show_pythons, [])
+            labels = []
+        self.after(0, self._show_pythons, labels)
 
     def _show_pythons(self, labels):
         self._pythons = [p for p, _ in labels]
@@ -436,29 +406,81 @@ class VenvManagerApp(tk.Tk):
         values = self.tree.item(sel[0], "values")
         path = Path(values[4])
         info = get_venv_info(path)
-        messagebox.showinfo(
-            info["name"],
-            f"名称: {info['name']}\n路径: {info['path']}\n"
-            f"Python: {info['version']}\n解释器: {info['python'] or '未找到'}\n"
-            f"已安装包: {info['packages']}\n继承系统包: {'是' if info['system_site'] else '否'}\n"
-            f"\n--- 如何启动该虚拟环境 ---\n{venv_activate_hint(path)}",
-        )
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"虚拟环境详情 - {info['name']}")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+
+        body = ttk.Frame(dlg, padding=12)
+        body.pack(fill="both", expand=True)
+
+        rows = [
+            ("名称", info["name"]),
+            ("路径", info["path"]),
+            ("Python 版本", info["version"]),
+            ("解释器", info["python"] or "未找到"),
+            ("已安装包", str(info["packages"])),
+            ("继承系统包", "是" if info["system_site"] else "否"),
+        ]
+        for i, (label, value) in enumerate(rows):
+            ttk.Label(body, text=f"{label}:").grid(
+                row=i, column=0, sticky="ne", padx=(0, 8), pady=2)
+            ttk.Label(body, text=value, wraplength=420).grid(
+                row=i, column=1, sticky="w", pady=2)
+
+        ttk.Separator(body).grid(
+            row=len(rows), columnspan=2, sticky="ew", pady=(10, 8))
+
+        def copy_cmd(text, btn):
+            """复制启动/退出命令到剪贴板并给出反馈"""
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            btn.config(text="已复制 ✓")
+            dlg.after(1500, lambda: btn.config(text="复制"))
+
+        def add_cmd_section(grid_row, title, commands):
+            """添加一组命令 (每条带只读输入框和复制按钮)"""
+            ttk.Label(body, text=f"{title}:").grid(
+                row=grid_row, column=0, sticky="nw", padx=(0, 8))
+            frame = ttk.Frame(body)
+            frame.grid(row=grid_row, column=1, sticky="w")
+            for label, cmd in commands:
+                row = ttk.Frame(frame)
+                row.pack(fill="x", pady=(0, 6 if label == commands[-1][0] else 3))
+                ttk.Label(row, text=label, width=11).pack(side="left")
+                # 只读输入框, 方便手动选中或 Ctrl+C
+                ent = ttk.Entry(row, width=48)
+                ent.insert(0, cmd)
+                ent.configure(state="readonly")
+                ent.pack(side="left", padx=(0, 6))
+                btn = ttk.Button(row, text="复制", width=9)
+                btn.configure(command=lambda t=cmd, b=btn: copy_cmd(t, b))
+                btn.pack(side="left")
+
+        add_cmd_section(len(rows) + 1, "启动命令", venv_activate_commands(path))
+        add_cmd_section(len(rows) + 2, "退出命令", DEACTIVATE_COMMANDS)
+
+        ttk.Button(body, text="关闭", command=dlg.destroy).grid(
+            row=len(rows) + 3, columnspan=2, sticky="e", pady=(10, 0))
+
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.grab_set()
+        dlg.focus_set()
 
     def do_create(self):
         d = self.current_dir.get().strip()
         name = self.venv_name.get().strip()
-        label = self.python_label.get()
-        python = self._py_map.get(label) or ""
+        python = self._py_map.get(self.python_label.get()) or ""
 
-        if not d or not Path(d).is_dir():
-            messagebox.showwarning("提示", "请先选择有效的项目目录")
-            return
-        if not name:
-            messagebox.showwarning("提示", "请输入虚拟环境名称")
-            return
-        if not python:
-            messagebox.showwarning("提示", "请先选择有效的 Python 解释器")
-            return
+        for invalid, tip in (
+            (not d or not Path(d).is_dir(), "请先选择有效的项目目录"),
+            (not name, "请输入虚拟环境名称"),
+            (not python, "请先选择有效的 Python 解释器"),
+        ):
+            if invalid:
+                messagebox.showwarning("提示", tip)
+                return
         target = Path(d) / name
         if target.exists():
             if not messagebox.askyesno("确认", f"{target}\n已存在, 继续将更新该环境, 是否继续?"):
@@ -474,11 +496,8 @@ class VenvManagerApp(tk.Tk):
         target = Path(d) / name
         # 前置校验: 确保所选解释器真正支持 -m venv (防止误选 exe/无效文件)
         try:
-            probe = run_hidden(
-                [python, "-c", "import sys; print(sys.version_info[:2])"],
-                capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=15,
-            )
+            probe = run_hidden([python, "-c", "import sys; print(sys.version_info[:2])"],
+                               timeout=15, **_RUN_KW)
         except Exception:
             probe = None
         if probe is None or probe.returncode != 0:
@@ -490,15 +509,8 @@ class VenvManagerApp(tk.Tk):
         if system_site:
             cmd.append("--system-site-packages")
         cmd.append(str(target))
-        kwargs = {
-            "capture_output": True,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "timeout": 600,
-        }
         try:
-            proc = run_hidden(cmd, **kwargs)
+            proc = run_hidden(cmd, timeout=600, **_RUN_KW)
             ok = proc.returncode == 0
             output = (proc.stdout or "") + (proc.stderr or "")
         except Exception as exc:
@@ -529,18 +541,17 @@ class VenvManagerApp(tk.Tk):
 class SingleInstance:
     """防止程序被重复启动 (Windows 命名互斥体 / 其他平台锁文件)"""
 
-    _mutex = None
-    _lock_file = None
-
     def __init__(self, name):
         self.name = name
         self._already = False
+        self._mutex = None
+        self._lock_file = None
         if os.name == "nt":
-            # 注意: 必须 use_last_error=True, 否则 get_last_error 取不到准确错误码
+            # use_last_error=True 才能通过 get_last_error 取到准确错误码
             self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             self._mutex = self._kernel32.CreateMutexW(None, False, name)
-            if not self._mutex or ctypes.get_last_error() == 183:
-                self._already = True  # ERROR_ALREADY_EXISTS: 其他实例已持有
+            if not self._mutex or ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+                self._already = True
         else:
             self._lock_file = Path(tempfile.gettempdir()) / f"{name}.lock"
             try:
@@ -554,20 +565,17 @@ class SingleInstance:
         return self._already
 
     def release(self):
-        # Windows: 关闭句柄, 内核对象引用计数归零即销毁, 允许再次启动
-        # Unix: 删除锁文件
         if os.name == "nt":
             if self._mutex:
-                self._kernel32.CloseHandle(self._mutex)
+                self._kernel32.CloseHandle(self._mutex)  # 句柄归零即销毁, 允许再次启动
                 self._mutex = None
-        else:
-            if self._lock_file:
-                try:
-                    os.close(self._fd)
-                    self._lock_file.unlink()
-                except OSError:
-                    pass
-                self._lock_file = None
+        elif self._lock_file:
+            try:
+                os.close(self._fd)
+                self._lock_file.unlink()
+            except OSError:
+                pass
+            self._lock_file = None
 
 
 def main():
