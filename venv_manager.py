@@ -23,7 +23,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
-if os.name == "nt":
+IS_WINDOWS = os.name == "nt"
+IS_FROZEN = getattr(sys, "frozen", False)
+
+if IS_WINDOWS:
     import ctypes
 
 # ---------------------------------------------------------------------------
@@ -37,22 +40,23 @@ _RUN_KW = dict(capture_output=True, text=True, encoding="utf-8", errors="replace
 
 def run_hidden(cmd, **kwargs):
     """运行子进程且不弹出控制台窗口 (Windows)"""
-    if os.name == "nt":
-        kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
-    return subprocess.run(cmd, **kwargs)
+    options = {**_RUN_KW, **kwargs}
+    if IS_WINDOWS:
+        options.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+    return subprocess.run(cmd, **options)
 
 
 def find_pythons() -> list:
     """查找系统中可用的 Python 解释器 (跨平台)"""
     found, seen = [], set()
     # 打包成 exe 后 sys.executable 指向程序自身, 不是解释器, 必须排除以免死循环
-    self_exe = str(Path(sys.executable).resolve()).lower() if getattr(sys, "frozen", False) else ""
+    self_exe = str(Path(sys.executable).resolve()).lower() if IS_FROZEN else ""
 
     def add(path):
         # 排除 Windows 商店别名 (python.exe 的 0 字节 stub)
         if path and path not in seen:
             try:
-                if os.name == "nt" and Path(path).stat().st_size == 0:
+                if IS_WINDOWS and Path(path).stat().st_size == 0:
                     return
             except OSError:
                 return
@@ -63,14 +67,14 @@ def find_pythons() -> list:
                 seen.add(path)
                 found.append(path)
 
-    if not frozen:
+    if not IS_FROZEN:
         add(sys.executable)  # 源码运行时, sys.executable 是有效解释器
 
-    if os.name == "nt":
+    if IS_WINDOWS:
         # 1) py 启动器: 逐行读取 "路径 注册信息" 格式, 取行首路径; 2) 兜底: where python
         for cmd, take_first in ((["py", "-0p"], True), (["where", "python"], False)):
             try:
-                r = run_hidden(cmd, timeout=15, **_RUN_KW)
+                r = run_hidden(cmd, timeout=15)
                 if r.returncode == 0:
                     for line in r.stdout.splitlines():
                         stripped = line.strip()
@@ -117,7 +121,7 @@ def python_version(python: str) -> str:
     try:
         r = run_hidden(
             [python, "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
-            timeout=15, **_RUN_KW,
+            timeout=15,
         )
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
@@ -128,7 +132,7 @@ def python_version(python: str) -> str:
 
 def is_venv_dir(path: Path) -> bool:
     """判断目录是否为虚拟环境 (PEP 405 或旧式 virtualenv)"""
-    if os.name == "nt":
+    if IS_WINDOWS:
         markers = (path / "pyvenv.cfg", path / "Scripts" / "python.exe", path / "Scripts" / "pythonw.exe")
     else:
         markers = (path / "pyvenv.cfg", path / "bin" / "python", path / "bin" / "python3")
@@ -158,7 +162,7 @@ def count_site_packages(site_packages: Path) -> int:
 def venv_activate_commands(venv_dir) -> list:
     """返回 [(shell 标签, 激活命令), ...] (按平台)"""
     venv = str(venv_dir).replace("\\", "/")
-    if os.name == "nt":
+    if IS_WINDOWS:
         return [
             ("cmd", f"{venv}/Scripts/activate.bat"),
             ("PowerShell", f"{venv}/Scripts/Activate.ps1"),
@@ -193,7 +197,7 @@ def get_venv_info(venv_dir: Path) -> dict:
     }
 
     # 定位解释器并获取版本
-    exe = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    exe = venv_dir / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
     if exe.is_file():
         info["version"] = python_version(str(exe))
         info["python"] = str(exe)
@@ -215,7 +219,7 @@ def get_venv_info(venv_dir: Path) -> dict:
             pass
 
     # 统计已安装包
-    if os.name == "nt":
+    if IS_WINDOWS:
         info["packages"] = count_site_packages(venv_dir / "Lib" / "site-packages")
     else:
         info["packages"] = sum(
@@ -497,7 +501,7 @@ class VenvManagerApp(tk.Tk):
         # 前置校验: 确保所选解释器真正支持 -m venv (防止误选 exe/无效文件)
         try:
             probe = run_hidden([python, "-c", "import sys; print(sys.version_info[:2])"],
-                               timeout=15, **_RUN_KW)
+                               timeout=15)
         except Exception:
             probe = None
         if probe is None or probe.returncode != 0:
@@ -510,7 +514,7 @@ class VenvManagerApp(tk.Tk):
             cmd.append("--system-site-packages")
         cmd.append(str(target))
         try:
-            proc = run_hidden(cmd, timeout=600, **_RUN_KW)
+            proc = run_hidden(cmd, timeout=600)
             ok = proc.returncode == 0
             output = (proc.stdout or "") + (proc.stderr or "")
         except Exception as exc:
@@ -546,7 +550,7 @@ class SingleInstance:
         self._already = False
         self._mutex = None
         self._lock_file = None
-        if os.name == "nt":
+        if IS_WINDOWS:
             # use_last_error=True 才能通过 get_last_error 取到准确错误码
             self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             self._mutex = self._kernel32.CreateMutexW(None, False, name)
@@ -565,7 +569,7 @@ class SingleInstance:
         return self._already
 
     def release(self):
-        if os.name == "nt":
+        if IS_WINDOWS:
             if self._mutex:
                 self._kernel32.CloseHandle(self._mutex)  # 句柄归零即销毁, 允许再次启动
                 self._mutex = None
